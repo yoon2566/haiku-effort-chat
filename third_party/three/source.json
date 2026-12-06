@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/mrdoob/three.js",
+  "version": "r180",
+  "files": ["public/dino/lib/three.core.js", "public/dino/lib/three.module.js"],
+  "integration": "Unmodified ES module copies used by the waiting-screen 3D dino game (public/dino/index.html). Each file keeps its upstream license header.",
+  "license": "MIT"
+}

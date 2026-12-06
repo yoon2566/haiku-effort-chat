@@ -10,13 +10,22 @@
     effortSelect: $('effortSelect'), imageModeToggle: $('imageModeToggle'), imageModeLabel: $('imageModeLabel')
   };
   const conversation = [];
-  const conversationMemory = window.HaikuConversationMemory.create();
+  let conversationMemory = window.HaikuConversationMemory.create();
+  // What the student sees, kept apart from `conversation` because compaction
+  // rewrites the model history while the visible chat stays as it was.
+  const chatLog = [];
+  let restoring = true;
   const attached = [];
   const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
   const MAX_HTML_BYTES = 2 * 1024 * 1024;
   const MAX_HTML_CHARS = 300000;
   const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
   const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+  // Pictures sent with an image request are redrawn smaller first.
+  const REFERENCE_MAX_EDGE = 1536;
+  const REFERENCE_MAX_BYTES = 3 * 1024 * 1024;
+  const CHAT_PLACEHOLDER = ui.prompt.placeholder;
+  const IMAGE_PLACEHOLDER = '만들 이미지를 설명해 주세요 (그림 4장까지 첨부)';
   let controller = null;
   let addingImages = false;
   const recoveryButtons = new Set();
@@ -42,7 +51,26 @@
   const THINKING_PREFERENCE = 'haiku-thinking-enabled';
   const EFFORT_PREFERENCE = 'haiku-effort';
   const EFFORTS = ['medium', 'high'];
+  const OPTION_PREFERENCE = 'haiku-model-option';
+  // Haiku is always available; the others appear only while a teacher has them on.
+  const MODEL_OPTIONS = [
+    { id: 'haiku-medium', label: 'Haiku 5.5', effort: 'medium', always: true },
+    { id: 'haiku-high', label: 'Haiku 5.5', effort: 'high', always: true },
+    { id: 'sol-medium', label: 'Sol 6.2', effort: 'medium' },
+    { id: 'sol-high', label: 'Sol 6.2', effort: 'high' },
+    { id: 'neon-medium', label: 'Neon 4', effort: 'medium' },
+    { id: 'neon-high', label: 'Neon 4', effort: 'high' },
+    { id: 'opus-medium', label: 'Opus 5.5', effort: 'medium' },
+    { id: 'opus-high', label: 'Opus 5.5', effort: 'high' }
+  ];
+  const optionInfo = id => MODEL_OPTIONS.find(item => item.id === id) || MODEL_OPTIONS[0];
+  // Only Haiku can turn reasoning off. The others always reason, so their toggle
+  // stays on and locked; the student's own Haiku preference is kept untouched.
+  const thinkingFixed = id => !optionInfo(id).always;
+  const optionName = id => { const info = optionInfo(id); return info.label + ' ' + info.effort[0].toUpperCase() + info.effort.slice(1); };
+  let enabledModels = [];
   let effort = 'medium';
+  let option = 'haiku-medium';
   let imageMode = false;
   let thinkingEnabled = false;
   try { thinkingEnabled = localStorage.getItem(THINKING_PREFERENCE) === 'true'; }
@@ -59,22 +87,93 @@
       localStorage.setItem(EFFORT_PREFERENCE, effort);
     }
   } catch {}
+  option = 'haiku-' + effort;
+  let savedOption = null;
+  try { savedOption = localStorage.getItem(OPTION_PREFERENCE); } catch {}
+  if (optionInfo(savedOption).id === savedOption && optionInfo(savedOption).always) option = savedOption;
+  const available = id => MODEL_OPTIONS.some(item => item.id === id) && (optionInfo(id).always || enabledModels.includes(id));
+  function chooseOption(id) {
+    option = available(id) ? id : 'haiku-' + optionInfo(id).effort;
+    effort = optionInfo(option).effort;
+    try { localStorage.setItem(OPTION_PREFERENCE, option); localStorage.setItem(EFFORT_PREFERENCE, effort); } catch {}
+  }
+  function renderOptions() {
+    const ids = MODEL_OPTIONS.filter(item => available(item.id)).map(item => item.id);
+    const current = [...ui.effortSelect.options].map(item => item.value);
+    if (ids.join() !== current.join()) {
+      ui.effortSelect.replaceChildren(...ids.map(id => {
+        const item = document.createElement('option'); item.value = id; item.textContent = optionName(id); return item;
+      }));
+    }
+    ui.effortSelect.value = option;
+  }
   function updateThinking() {
-    ui.effortSelect.value = effort;
+    renderOptions();
+    $('modelDisplay').textContent = optionInfo(option).label;
     $('effortDisplay').textContent = effort[0].toUpperCase() + effort.slice(1);
     ui.imageModeToggle.setAttribute('aria-checked', String(imageMode));
     ui.imageModeLabel.textContent = imageMode ? '이미지 켜짐' : '이미지 꺼짐';
-    ui.imageModeToggle.title = imageMode ? '이미지 생성 끄기 · 하이쿠와 대화해요' : '이미지 생성 켜기 · 입력한 문장으로 리크래프트 이미지를 만들어요';
-    ui.thinkingToggle.setAttribute('aria-checked', String(thinkingEnabled));
-    ui.thinkingLabel.textContent = thinkingEnabled ? '추론 켜짐' : '추론 꺼짐';
-    ui.thinkingToggle.title = thinkingEnabled
-      ? '추론 끄기 · 추가 추론 없이 답변을 시작해요.'
-      : '추론 켜기 · 복잡한 문제를 더 검토하며, 응답 시작까지 시간이 더 걸릴 수 있어요.';
+    ui.imageModeToggle.title = imageMode ? '이미지 생성 끄기 · 하이쿠와 대화해요' : '이미지 생성 켜기 · 입력한 문장과 첨부한 그림으로 이미지를 만들어요';
+    ui.prompt.placeholder = imageMode ? IMAGE_PLACEHOLDER : CHAT_PLACEHOLDER;
+    const fixed = thinkingFixed(option), shown = fixed || thinkingEnabled;
+    ui.thinkingToggle.setAttribute('aria-checked', String(shown));
+    ui.thinkingLabel.textContent = shown ? '추론 켜짐' : '추론 꺼짐';
+    ui.thinkingToggle.classList.toggle('thinking-fixed', fixed);
+    ui.thinkingToggle.setAttribute('aria-disabled', String(fixed));
+    $('thinkingHint').textContent = fixed
+      ? optionInfo(option).label + '는 추론을 끌 수 없어서 항상 켜져 있어요.'
+      : '켜면 복잡한 문제를 더 검토하며, 응답 시작까지 시간이 더 걸릴 수 있어요. 선택한 에포트로 답변해요.';
+    ui.thinkingToggle.title = fixed
+      ? optionInfo(option).label + '는 추론을 끌 수 없어요. 항상 추론한 뒤 답해요.'
+      : thinkingEnabled
+        ? '추론 끄기 · 추가 추론 없이 답변을 시작해요.'
+        : '추론 켜기 · 복잡한 문제를 더 검토하며, 응답 시작까지 시간이 더 걸릴 수 있어요.';
+  }
+
+  // While a reply is generating, show the 3D dino game; it closes itself when the reply ends.
+  let waitGame = null, waitGameTimer = null, waitGameClosedAt = 0, waitGameEnabled = true;
+  // Open after a short delay so very quick replies do not flash the popup.
+  function scheduleWaitGame() {
+    closeWaitGame();
+    ui.prompt.blur();
+    waitGameTimer = setTimeout(() => { waitGameTimer = null; if (controller) openWaitGame(); }, 1000);
+  }
+  // Keys still being pressed for the game must not land in the prompt right after it closes.
+  ui.prompt.addEventListener('keydown', event => {
+    if (performance.now() - waitGameClosedAt < 800 && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+  }, true);
+  function openWaitGame() {
+    if (waitGame || !waitGameEnabled) return;
+    const overlay = document.createElement('div');
+    overlay.className = 'wait-game';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-label', '답변을 기다리는 동안 공룡 게임');
+    const box = document.createElement('div'); box.className = 'wait-game-box';
+    const bar = document.createElement('div'); bar.className = 'wait-game-bar';
+    const label = document.createElement('span'); label.textContent = '답변을 만드는 동안 공룡 게임! 답변이 나오면 자동으로 닫혀요.';
+    const close = document.createElement('button'); close.type = 'button'; close.className = 'wait-game-close'; close.textContent = '닫기'; close.setAttribute('aria-label', '공룡 게임 닫기');
+    close.addEventListener('click', () => { closeWaitGame(); });
+    const stop = document.createElement('button'); stop.type = 'button'; stop.className = 'wait-game-close wait-game-stop'; stop.textContent = '응답 중지';
+    stop.addEventListener('click', () => { if (controller) controller.abort(); });
+    const buttons = document.createElement('div'); buttons.className = 'wait-game-buttons'; buttons.append(stop, close);
+    const frame = document.createElement('iframe'); frame.src = '/dino/'; frame.title = '3D 공룡 달리기'; frame.allow = 'autoplay';
+    frame.addEventListener('load', () => { try { frame.contentWindow.focus(); } catch {} });
+    bar.append(label, buttons); box.append(bar, frame); overlay.append(box);
+    document.body.append(overlay);
+    waitGame = overlay;
+  }
+  function closeWaitGame() {
+    if (waitGameTimer) { clearTimeout(waitGameTimer); waitGameTimer = null; }
+    if (!waitGame) return;
+    waitGame.remove();
+    waitGame = null;
+    waitGameClosedAt = performance.now();
   }
 
   function updateSend() {
-    ui.send.disabled = !controller && (addingImages || (!ui.prompt.value.trim() && !attached.length));
-    ui.attach.disabled = Boolean(controller) || addingImages || imageMode;
+    ui.send.disabled = !controller && (restoring || addingImages || (!ui.prompt.value.trim() && !attached.length));
+    $('newChat').disabled = Boolean(controller) || restoring;
+    ui.attach.disabled = Boolean(controller) || addingImages;
     ui.thinkingToggle.disabled = Boolean(controller) || imageMode;
     ui.effortSelect.disabled = Boolean(controller) || imageMode;
     ui.imageModeToggle.disabled = Boolean(controller);
@@ -158,6 +257,32 @@
     return total;
   }
 
+  // Redraw a picture within the size limits. This also drops photo metadata.
+  async function referenceImage(item) {
+    if (!/^data:image\/(png|jpeg|webp);/.test(item.data)) throw new Error('이미지 모드에는 PNG, JPG, WebP 그림만 첨부할 수 있어요.');
+    const source = new Image();
+    source.src = item.data;
+    try { await source.decode(); } catch { throw new Error(item.name + ' 그림을 읽지 못했어요. 다른 파일로 첨부해 주세요.'); }
+    const scale = Math.min(1, REFERENCE_MAX_EDGE / Math.max(source.naturalWidth, source.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(source.naturalHeight * scale));
+    const pen = canvas.getContext('2d');
+    const encode = async (type, quality) => {
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, type, quality));
+      return blob && blob.type === type && blob.size <= REFERENCE_MAX_BYTES ? { name: item.name, size: blob.size, data: await readImage(blob) } : null;
+    };
+    const draw = () => pen.drawImage(source, 0, 0, canvas.width, canvas.height);
+    let result = null;
+    if (!item.data.startsWith('data:image/jpeg')) { draw(); result = await encode('image/png'); }
+    if (!result) {
+      pen.fillStyle = '#fff'; pen.fillRect(0, 0, canvas.width, canvas.height); draw();
+      for (const quality of [0.9, 0.75, 0.6]) { result = await encode('image/jpeg', quality); if (result) break; }
+    }
+    if (!result) throw new Error(item.name + ' 그림의 크기를 줄이지 못했어요. 더 작은 그림을 첨부해 주세요.');
+    return result;
+  }
+
   async function addImages(files) {
     if (controller || addingImages) return;
     addingImages = true;
@@ -167,6 +292,7 @@
       for (const file of files) {
         const isHtml = /\.html?$/i.test(file.name || '');
         if (isHtml) {
+          if (imageMode) { issues.push('이미지 모드에는 HTML 파일을 첨부할 수 없어요. 이미지 스위치를 끄고 첨부해 주세요.'); continue; }
           if (attached.filter(item => item.kind === 'html').length >= 4) { issues.push('HTML 파일은 한 번에 4개까지 첨부할 수 있습니다.'); continue; }
           if (!file.size || file.size > MAX_HTML_BYTES) { issues.push('HTML 파일은 비어 있지 않은 2MB 이하 파일을 선택해 주세요.'); continue; }
           const text = await file.text();
@@ -288,6 +414,7 @@
   // The chat is hidden while a game plays, which collapses the page height and
   // resets the scroll. Remember where the reader was so closing returns there.
   let previewScrollY = null;
+  let previewErrorMessage = '';
 
   function openPreview(html) {
     activePreviewHtml = html;
@@ -296,7 +423,8 @@
     if (!ui.previewDialog.open) ui.previewDialog.showModal();
     previewToken = crypto.randomUUID();
     $('previewError').hidden = true;
-    $('previewError').textContent = '';
+    $('previewErrorText').textContent = '';
+    previewErrorMessage = '';
     // Each run gets a fresh frame so old game timers and navigation cannot affect it.
     const frame = ui.previewFrame.cloneNode(false);
     frame.removeAttribute('srcdoc');
@@ -327,9 +455,23 @@
       return;
     }
     if (event.data?.type !== 'haiku-preview-error') return;
-    $('previewError').textContent = '게임 코드 오류: ' + String(event.data.message).slice(0, 500) +
-      '\n이 내용을 대화창에 보내 게임 수정을 요청해 주세요.';
+    previewErrorMessage = String(event.data.message).slice(0, 500);
+    $('previewErrorText').textContent = '게임 코드 오류: ' + previewErrorMessage +
+      '\n오른쪽 「고치기」를 누르면 하이쿠가 자동으로 고쳐요.';
     $('previewError').hidden = false;
+  });
+
+  // One tap sends the preview error to the chat as a fix request.
+  $('previewFix').addEventListener('click', () => {
+    if (!previewErrorMessage || controller || restoring || addingImages) return;
+    const message = previewErrorMessage;
+    ui.previewDialog.close();
+    if (imageMode) { imageMode = false; updateThinking(); }
+    ui.prompt.value = '게임을 실행했더니 이런 오류가 났어요.\n오류: ' + message +
+      '\n오류 원인을 찾아 고친 게임의 전체 HTML 코드를 생략 없이 html 코드 블록으로 다시 보내 주세요. 다른 기능은 그대로 유지해 주세요.';
+    resizePrompt();
+    updateSend();
+    ui.composer.requestSubmit();
   });
 
   function downloadHtml(html) {
@@ -392,7 +534,7 @@
         const node = document.createElement(part.type === 'code' ? 'details' : 'div');
         node.className = part.type === 'code' ? 'code-block' : 'prose';
         const content = document.createTextNode('');
-        let summary, labelNode;
+        let summary, labelNode, pre;
         if (part.type === 'code') {
           summary = document.createElement('summary');
           labelNode = document.createElement('span');
@@ -409,7 +551,7 @@
             copyCode(copy, entry.text);
           });
           summary.append(labelNode, copy);
-          const pre = document.createElement('pre');
+          pre = document.createElement('pre');
           const code = document.createElement('code');
           code.append(content);
           pre.append(code);
@@ -417,12 +559,38 @@
         } else node.append(content);
         if (entry) entry.node.replaceWith(node);
         else target.append(node);
-        entry = { type: part.type, node, content, host: content.parentNode, summary, labelNode, text: '' };
+        entry = { type: part.type, node, content, host: content.parentNode, summary, labelNode, pre, text: '', writing: false, follow: true, autoTop: 0 };
         view.parts[i] = entry;
+        if (pre) {
+          // While code is being written, keep the open code box at its newest line.
+          // Scrolling up to read pauses this; scrolling back to the bottom resumes it.
+          const current = entry;
+          node.addEventListener('toggle', () => {
+            if (node.open && current.writing) { current.follow = true; pre.scrollTop = pre.scrollHeight; current.autoTop = pre.scrollTop; }
+          });
+          // A finger resting on the code box means the student is reading: pause
+          // following until they let go (slow touch drags move only a few pixels).
+          pre.addEventListener('pointerdown', () => { current.touching = true; current.follow = false; }, { passive: true });
+          const release = () => { current.touching = false; };
+          pre.addEventListener('pointerup', release, { passive: true });
+          pre.addEventListener('pointercancel', release, { passive: true });
+          pre.addEventListener('touchend', release, { passive: true });
+        }
       }
+      // The render that finishes a block still scrolls its last lines into view.
+      const wasWriting = Boolean(entry.writing);
+      if (entry.pre) entry.writing = !complete && !part.complete;
+      const following = entry.pre && (entry.writing || wasWriting) && entry.node.open;
       const value = part.type === 'code' ? part.text : part.text.trim();
       // Append streamed text without rebuilding large code blocks or losing scroll/focus.
       if (value !== entry.text) {
+        // Decide before new text lands: at the bottom means follow (again);
+        // above the spot we last scrolled to means the student is reading.
+        if (following && !entry.touching) {
+          const pre = entry.pre;
+          if (pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24) entry.follow = true;
+          else if (pre.scrollTop < entry.autoTop - 4) entry.follow = false;
+        }
         if (value.startsWith(entry.text)) {
           const suffix = value.slice(entry.text.length);
           // Bound individual text-node edits so long games don't reshape one huge node.
@@ -436,6 +604,10 @@
           entry.host.replaceChildren(entry.content);
         }
         entry.text = value;
+        if (following && entry.follow && !entry.touching) {
+          entry.pre.scrollTop = entry.pre.scrollHeight;
+          entry.autoTop = entry.pre.scrollTop;
+        }
       }
       if (entry.summary) {
         const label = (part.language ? part.language.toUpperCase() + ' 코드' : '코드') + (!complete && !part.complete ? ' 작성 중…' : '');
@@ -451,7 +623,7 @@
         const preview = document.createElement('button');
         preview.className = 'preview-button';
         preview.type = 'button';
-        preview.textContent = '▶ 게임 미리보기';
+        preview.textContent = '▶ 만든 파일 보기';
         preview.addEventListener('click', () => openPreview(html));
         const download = document.createElement('button');
         download.className = 'download-button';
@@ -486,7 +658,7 @@
   }
 
   function appendFailureDetails(article, details) {
-    const lines = ['에포트: ' + details.effort, '추론: ' + (details.thinkingEnabled ? '켜짐' : '꺼짐')];
+    const lines = ['모델: ' + optionName(details.option), '에포트: ' + details.effort, '추론: ' + (details.thinkingEnabled ? '켜짐' : '꺼짐')];
     if (details.finishReason) lines.push('종료 사유: ' + details.finishReason);
     if (details.nativeFinishReason) lines.push('모델 종료 사유: ' + details.nativeFinishReason);
     const completion = details.usage?.completion_tokens;
@@ -526,7 +698,7 @@
     image.addEventListener('load', () => { if (followResult) scrollBottom(); }, {once:true});
     image.src = result.image;
     image.alt = '요청한 설명으로 생성한 이미지'; image.decoding = 'async';
-    const caption = document.createElement('figcaption'); caption.textContent = 'Recraft V4.1 Flash';
+    const caption = document.createElement('figcaption'); caption.textContent = 'AI로 만든 이미지';
     const actions = document.createElement('div'); actions.className = 'game-actions';
     const filename = 'generated-image.' + ({'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[result.mediaType] || 'png');
     const imageFile = () => {
@@ -541,6 +713,15 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
     download.textContent = '↓ 이미지 다운로드';
+    const enlarge = document.createElement('button'); enlarge.type = 'button'; enlarge.className = 'preview-button';
+    enlarge.textContent = '↗ 크게 보기';
+    let enlargedUrl = null;
+    enlarge.addEventListener('click', () => {
+      // Kept while this page is open so the new tab can be reloaded.
+      enlargedUrl ||= URL.createObjectURL(imageFile());
+      const link = document.createElement('a'); link.href = enlargedUrl; link.target = '_blank'; link.rel = 'noopener';
+      document.body.append(link); link.click(); link.remove();
+    });
     const attach = document.createElement('button'); attach.type = 'button'; attach.className = 'preview-button';
     attach.textContent = '다음 대화에 첨부';
     attach.addEventListener('click', async () => {
@@ -550,7 +731,7 @@
       if (!ui.status.textContent) status('이미지를 첨부했습니다. 이 이미지로 만들 게임이나 수정할 내용을 입력해 주세요.');
       ui.prompt.focus();
     });
-    actions.append(download, attach); figure.append(image, caption); target.append(figure, actions);
+    actions.append(download, enlarge, attach); figure.append(image, caption); target.append(figure, actions);
   }
 
   async function send(event, retry = null) {
@@ -559,13 +740,16 @@
     const prompt = retry ? retry.prompt : ui.prompt.value.trim();
     const sourceAttachments = retry ? retry.pending : [...attached];
     const requestImageMode = retry ? false : imageMode;
-    const requestEffort = retry ? 'medium' : effort;
-    const requestThinkingEnabled = !retry && thinkingEnabled;
-    if ((!prompt && !sourceAttachments.length) || addingImages) return;
-    if (requestImageMode && sourceAttachments.length) { status('이미지 모드에서는 첨부 파일을 제거하고 만들 이미지의 설명을 입력해 주세요.'); return; }
+    const requestOption = retry ? 'haiku-medium' : option;
+    const requestEffort = optionInfo(requestOption).effort;
+    const requestThinkingEnabled = thinkingFixed(requestOption) || (!retry && thinkingEnabled);
+    if ((!prompt && !sourceAttachments.length) || addingImages || restoring) return;
+    if (requestImageMode && sourceAttachments.some(item => item.kind === 'html')) { status('이미지 모드에는 HTML 파일을 첨부할 수 없어요. HTML 첨부를 지우거나 이미지 스위치를 꺼 주세요.'); return; }
+    if (requestImageMode && !prompt) { status('만들 이미지의 설명을 글로 적어 주세요.'); return; }
+    if (requestImageMode && (/https?:\/\//i.test(prompt) || /(?:^|[^a-z])html(?![a-z])/i.test(prompt))) { status('홈페이지는 이미지 스위치를 끄고 요청해 주세요.'); return; }
     if (requestImageMode && prompt.length > 12000) { status('이미지 설명은 12,000자 이내로 입력해 주세요.'); return; }
     const files = sourceAttachments.filter(item => item.kind === 'html');
-    const images = sourceAttachments.filter(item => item.kind !== 'html');
+    let images = sourceAttachments.filter(item => item.kind !== 'html');
     const text = [prompt || (files.length ? '첨부한 HTML 파일의 코드를 살펴보고 설명해 주세요.' : '첨부한 이미지를 살펴보고 설명해 주세요.'),
       ...files.map(file => '\n[첨부 HTML 파일: ' + file.name + ']\n' + file.text + '\n[첨부 HTML 파일 끝]'),
       ...(files.length ? ['HTML 파일 수정 요청이라면 수정한 파일의 전체 내용을 생략 없이 html 코드 블록으로 반환해 주세요. 다운로드하고 바로 실행할 수 있도록 <!doctype html>, <html>, </html>을 포함한 완전한 문서로 작성하고, 변경하지 않은 코드도 유지해 주세요. 설명만 요청했다면 설명에 답해 주세요.'] : [])].join('\n');
@@ -573,7 +757,23 @@
     // canonical game intact on cancellation, network failure or invalid summary.
     controller = new AbortController();
     updateSend();
-    try {
+    if (requestImageMode) {
+      // An image request stands alone, so the earlier chat is neither sent nor summarized.
+      try {
+        if (images.length) status('첨부한 그림을 준비하고 있어요…');
+        const prepared = [];
+        for (const image of images) {
+          prepared.push(await referenceImage(image));
+          controller.signal.throwIfAborted();
+        }
+        images = prepared;
+      } catch (error) {
+        controller = null; updateSend();
+        status(error.name === 'AbortError' ? '이미지 생성을 중지했습니다.' : error.message);
+        return;
+      }
+      controller = null;
+    } else try {
       const prepared = await conversationMemory.prepare(conversation, {role: 'user', content: text}, async (previous, transcript, signal) => {
         status('이전 대화를 정리하고 있어요. 최신 게임 코드는 그대로 유지합니다…');
         const response = await fetch('/api/chat', {
@@ -589,6 +789,7 @@
         const note = document.createElement('p'); note.className = 'continuity-note'; note.setAttribute('role', 'status');
         note.textContent = '이전 대화를 정리했어요. 최신 게임 코드와 작업 내용을 이어서 사용합니다.';
         ui.messages.append(note);
+        chatLog.push({ role: 'note', text: note.textContent });
       }
     } catch (error) {
       status(error.name === 'AbortError' ? '대화 정리를 중지했습니다. 기존 대화와 코드는 그대로입니다.' : (error.message || '대화 정리에 실패했습니다.') + ' 작성한 요청은 그대로 남아 있습니다.');
@@ -598,8 +799,8 @@
     const clearDraft = ui.prompt.value.trim() === prompt && attached.length === sourceAttachments.length && attached.every((item, index) => item === sourceAttachments[index]);
     const pending = [...sourceAttachments];
     if (retry) {
-      effort = 'medium'; thinkingEnabled = false; imageMode = false;
-      try { localStorage.setItem(EFFORT_PREFERENCE, effort); localStorage.setItem(THINKING_PREFERENCE, 'false'); } catch {}
+      chooseOption('haiku-medium'); thinkingEnabled = false; imageMode = false;
+      try { localStorage.setItem(THINKING_PREFERENCE, 'false'); } catch {}
       updateThinking();
     }
     recoveryButtons.forEach(button => button.closest('.recovery-actions').remove());
@@ -609,7 +810,8 @@
       ...images.map(image => ({ type: 'image_url', image_url: { url: image.data } }))
     ] : text;
     const userMessage = { role: 'user', content: userContent };
-    conversation.push(userMessage);
+    // Pictures for an image request stay out of the history sent with later chats.
+    conversation.push(requestImageMode ? { role: 'user', content: text } : userMessage);
     if (files.length) conversationMemory.record(files.map(file => '<!-- 첨부 파일: ' + file.name.replace(/-->/g, '') + ' -->\n' + file.text).join('\n\n'));
     if (!retry) appendUser(prompt, images, files);
     const target = appendAssistant();
@@ -621,6 +823,7 @@
     controller = new AbortController();
     updateSend();
     scrollBottom();
+    scheduleWaitGame();
     let answer = '', finishReason = '', nativeFinishReason = '', generationId = '', messageId = '', usage = null, renderTimer = null, generatedImage = null, responseReader = null;
     let receivedEnd = false, responseStarted = false, reasoningText = '', reasoningEndedAt = null, reasoningStopped = false, nativeStream = null, responseComplete = false, webFetchView = null, webFetchRequests = null;
     const reasoningStartedAt = performance.now();
@@ -683,9 +886,10 @@
     try {
       const response = await fetch('/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: conversation, thinkingEnabled: requestThinkingEnabled, effort: requestEffort, imageMode: requestImageMode, ...(window.HaikuNativeStream ? {streamProtocol: window.HaikuNativeStream.protocol} : {}) }), signal: controller.signal
+        body: JSON.stringify({ messages: requestImageMode ? [userMessage] : conversation, thinkingEnabled: requestThinkingEnabled, effort: requestEffort, option: requestOption, imageMode: requestImageMode, ...(window.HaikuNativeStream ? {streamProtocol: window.HaikuNativeStream.protocol} : {}) }), signal: controller.signal
       });
       generationId = response.headers.get('X-Generation-Id') || '';
+      if (response.status === 403) void refreshModels();
       if (!response.ok) throw new Error(await responseError(response));
       if (response.headers.get('X-Haiku-Web-Fetch') === 'exa') {
         const panel = document.createElement('details'); panel.className = 'response-details';
@@ -697,7 +901,7 @@
         const result = await response.json();
         if (result.type !== 'image' || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(result.image || '')) throw new Error('이미지 생성 결과를 확인하지 못했습니다.');
         generatedImage = result;
-        answer = '요청한 이미지를 생성했습니다. (Recraft V4.1 Flash)';
+        answer = '요청한 이미지를 생성했습니다.';
         return;
       }
       if (!response.body) throw new Error('브라우저에서 응답을 읽지 못했습니다. 다시 시도해 주세요.');
@@ -742,11 +946,12 @@
           renderAttachments();
         }
         if (responseStarted && !requestImageMode && error.name !== 'AbortError') {
-          appendFailureDetails(target.article, {effort: requestEffort, thinkingEnabled: requestThinkingEnabled, finishReason, nativeFinishReason, generationId, messageId, usage});
+          appendFailureDetails(target.article, {option: requestOption, effort: requestEffort, thinkingEnabled: requestThinkingEnabled, finishReason, nativeFinishReason, generationId, messageId, usage});
           if (finishReason !== 'content_filter' && nativeFinishReason !== 'refusal') offerRetry(target.article, {prompt, pending});
         }
       }
     } finally {
+      closeWaitGame();
       if (renderTimer) clearTimeout(renderTimer);
       if (reasoningTimer) clearInterval(reasoningTimer);
       updateReasoning(true);
@@ -754,8 +959,14 @@
       if (answer) {
         conversation.push({ role: 'assistant', content: answer });
         if (responseComplete && !generatedImage) conversationMemory.record(gameHtml(answer));
+        const answerComplete = nativeStream ? responseComplete : true;
         if (generatedImage) renderGeneratedImage(target.content, generatedImage);
-        else renderAnswer(target.content, answer, nativeStream ? responseComplete : true);
+        else renderAnswer(target.content, answer, answerComplete);
+        chatLog.push(
+          { role: 'user', prompt, images: images.map(image => ({ name: image.name, data: image.data })), files: files.map(file => ({ name: file.name })) },
+          { role: 'assistant', answer, complete: answerComplete, ...(generatedImage ? { image: { image: generatedImage.image, mediaType: generatedImage.mediaType } } : {}) }
+        );
+        saveChat();
       } else target.content.replaceChildren();
       if (responseReader) await responseReader.cancel().catch(() => {});
       controller = null;
@@ -768,6 +979,8 @@
   ui.composer.addEventListener('submit', send);
   ui.thinkingToggle.addEventListener('click', () => {
     if (controller || imageMode) return;
+    // Tablets show no tooltip, so explain the lock on tap instead.
+    if (thinkingFixed(option)) { status(optionInfo(option).label + '는 추론을 끌 수 없어요. 추론을 끄려면 Haiku 5.5를 골라 주세요.'); return; }
     thinkingEnabled = !thinkingEnabled;
     try { localStorage.setItem(THINKING_PREFERENCE, String(thinkingEnabled)); }
     catch { /* Keep this page's preference even if it cannot be persisted. */ }
@@ -775,16 +988,148 @@
   });
   ui.effortSelect.addEventListener('change', () => {
     if (controller || imageMode) return;
-    effort = EFFORTS.includes(ui.effortSelect.value) ? ui.effortSelect.value : 'medium';
-    try { localStorage.setItem(EFFORT_PREFERENCE, effort); localStorage.setItem(THINKING_PREFERENCE, String(thinkingEnabled)); } catch {}
+    savedOption = null;
+    if (ui.status.textContent.includes('추론을 끌 수 없어요')) status('');
+    chooseOption(ui.effortSelect.value);
+    try { localStorage.setItem(THINKING_PREFERENCE, String(thinkingEnabled)); } catch {}
     updateThinking(); updateSend();
   });
   ui.imageModeToggle.addEventListener('click', () => {
     if (controller) return;
     imageMode = !imageMode;
     updateThinking(); updateSend();
-    status(imageMode ? '입력한 문장으로 이미지를 만들어요. 리크래프트 V4.1 Flash를 사용합니다.' : '');
+    status(imageMode ? '입력한 문장과 첨부한 그림으로 이미지를 만들어요.' : '');
   });
+  // Teacher-controlled models: students see changes within seconds without a reload,
+  // and the server refuses any model that is switched off.
+  const modelDialog = $('modelDialog');
+  let teacherAuthenticated = false, firstModels = true, modelBusy = false, modelsLoading = false;
+  function renderModelDialog() {
+    $('modelLoginForm').hidden = teacherAuthenticated;
+    $('modelChoices').hidden = !teacherAuthenticated;
+    $('modelLogout').hidden = !teacherAuthenticated;
+    $('waitGameChoice').hidden = !teacherAuthenticated;
+    $('waitGameToggle').checked = waitGameEnabled;
+    $('waitGameToggle').disabled = modelBusy;
+    $('modelPassword').disabled = $('modelLoginSubmit').disabled = $('modelLogout').disabled = modelBusy;
+    const box = $('modelChoices');
+    if (!box.querySelector('input')) {
+      MODEL_OPTIONS.forEach(item => {
+        const label = document.createElement('label'); label.className = 'model-choice';
+        const input = document.createElement('input'); input.type = 'checkbox'; input.value = item.id;
+        const name = document.createElement('span'); name.textContent = optionName(item.id);
+        label.append(input, name);
+        if (item.always) { const note = document.createElement('small'); note.textContent = '항상 사용'; label.append(note); }
+        box.append(label);
+      });
+    }
+    box.querySelectorAll('input').forEach(input => {
+      const always = optionInfo(input.value).always;
+      input.checked = always || enabledModels.includes(input.value);
+      input.disabled = always || modelBusy;
+    });
+  }
+  function applyModels(list, authenticated) {
+    if (!Array.isArray(list)) return;
+    enabledModels = list.filter(id => MODEL_OPTIONS.some(item => item.id === id && !item.always));
+    if (typeof authenticated === 'boolean') teacherAuthenticated = authenticated;
+    if (firstModels) {
+      firstModels = false;
+      if (savedOption && savedOption !== option && available(savedOption) && !controller) chooseOption(savedOption);
+    }
+    if (!available(option)) {
+      const turnedOff = optionName(option);
+      chooseOption('haiku-' + effort);
+      status('선생님이 ' + turnedOff + ' 모델을 껐어요. ' + optionName(option) + ' 모델로 바꿨어요.');
+    }
+    updateThinking(); updateSend(); renderModelDialog();
+  }
+  // Switching the game off also closes a game that is already open.
+  function applyWaitGame(value) {
+    if (typeof value !== 'boolean') return;
+    waitGameEnabled = value;
+    if (!value && waitGame) closeWaitGame();
+    renderModelDialog();
+  }
+  async function modelRequest(path = '', options = {}) {
+    const response = await fetch('/api/models' + path, { cache: 'no-store', ...options });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(typeof data.error === 'string' ? data.error : '모델 설정에 연결하지 못했습니다. 다시 시도해 주세요.');
+      error.status = response.status; throw error;
+    }
+    applyWaitGame(data.waitGame);
+    return data;
+  }
+  async function refreshModels() {
+    if (modelsLoading || modelBusy) return;
+    modelsLoading = true;
+    try { const data = await modelRequest(); applyModels(data.enabled, data.authenticated); }
+    catch { /* Haiku keeps working; the next check retries. */ }
+    finally { modelsLoading = false; }
+  }
+  function modelNote(text) { $('modelStatus').textContent = text; }
+  $('modelOpen').addEventListener('click', () => {
+    modelNote('');
+    renderModelDialog();
+    if (!modelDialog.open) modelDialog.showModal();
+    if (!teacherAuthenticated) $('modelPassword').focus();
+    void refreshModels();
+  });
+  $('modelClose').addEventListener('click', () => modelDialog.close());
+  modelDialog.addEventListener('close', () => { $('modelPassword').value = ''; });
+  $('modelLoginForm').addEventListener('submit', async event => {
+    event.preventDefault();
+    const password = $('modelPassword').value;
+    if (!password || modelBusy) return;
+    modelBusy = true; renderModelDialog(); modelNote('확인하고 있어요…');
+    try {
+      const data = await modelRequest('/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+      $('modelPassword').value = '';
+      modelBusy = false; applyModels(data.enabled, true);
+      modelNote('체크한 모델만 학생 화면에 보여요. 바꾸면 바로 저장됩니다.');
+    } catch (error) { modelNote(error.message); }
+    finally { modelBusy = false; renderModelDialog(); }
+  });
+  $('modelChoices').addEventListener('change', async event => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || modelBusy) return;
+    const next = new Set(enabledModels);
+    if (input.checked) next.add(input.value); else next.delete(input.value);
+    modelBusy = true; renderModelDialog(); input.checked = next.has(input.value); modelNote('저장하고 있어요…');
+    try {
+      const data = await modelRequest('', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: [...next] }) });
+      modelBusy = false; applyModels(data.enabled, true);
+      modelNote(optionName(input.value) + (data.enabled.includes(input.value) ? ' 켜짐 · 학생 화면에 곧 나타나요.' : ' 꺼짐 · 학생은 더 이상 쓸 수 없어요.'));
+    } catch (error) {
+      if (error.status === 401) teacherAuthenticated = false;
+      modelNote(error.message);
+    } finally { modelBusy = false; renderModelDialog(); }
+  });
+  $('waitGameToggle').addEventListener('change', async event => {
+    if (modelBusy) return;
+    const wanted = event.target.checked;
+    modelBusy = true; renderModelDialog(); event.target.checked = wanted; modelNote('저장하고 있어요…');
+    try {
+      const data = await modelRequest('', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ waitGame: wanted }) });
+      modelBusy = false; applyModels(data.enabled, true);
+      modelNote(data.waitGame ? '공룡 게임 켜짐 · 답을 기다리는 동안 게임이 나와요.' : '공룡 게임 꺼짐 · 답을 기다리는 동안 게임이 나오지 않아요.');
+    } catch (error) {
+      if (error.status === 401) teacherAuthenticated = false;
+      modelNote(error.message);
+    } finally { modelBusy = false; renderModelDialog(); }
+  });
+  $('modelLogout').addEventListener('click', async () => {
+    if (modelBusy) return;
+    modelBusy = true; renderModelDialog();
+    try { const data = await modelRequest('/logout', { method: 'POST' }); modelBusy = false; applyModels(data.enabled, false); modelNote('로그아웃했어요.'); }
+    catch (error) { modelNote(error.message); }
+    finally { modelBusy = false; renderModelDialog(); }
+  });
+  setInterval(() => { if (!document.hidden) void refreshModels(); }, 20000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshModels(); });
+  void refreshModels();
+
   ui.prompt.addEventListener('input', () => { resizePrompt(); updateSend(); });
   ui.prompt.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -817,6 +1162,84 @@
       requestAnimationFrame(restore);
     }
   });
+  // Keep the chat in this browser (IndexedDB) so a refresh or closed tab does not
+  // lose it. Only the 새 대화 button, or clearing browser data, removes it.
+  const CHAT_DB = 'haiku-chat', CHAT_STORE = 'chat', CHAT_KEY = 'current';
+  let chatDb = null;
+  function openChatDb() {
+    if (chatDb) return chatDb;
+    chatDb = new Promise((resolve, reject) => {
+      if (!window.indexedDB) { reject(new Error('IndexedDB unavailable')); return; }
+      const request = indexedDB.open(CHAT_DB, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore(CHAT_STORE);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    chatDb.catch(() => { chatDb = null; });
+    return chatDb;
+  }
+  async function chatStore(mode, action) {
+    const db = await openChatDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(CHAT_STORE, mode);
+      const request = action(tx.objectStore(CHAT_STORE));
+      tx.oncomplete = () => resolve(request.result);
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  }
+  function saveChat() {
+    const state = { version: 1, savedAt: Date.now(), conversation: [...conversation], chatLog: [...chatLog], memory: conversationMemory.snapshot() };
+    chatStore('readwrite', store => store.put(state, CHAT_KEY))
+      .catch(() => status('이 브라우저에 대화를 저장하지 못했어요. 새로고침하면 대화가 사라질 수 있어요.'));
+  }
+  function renderSavedChat() {
+    for (const entry of chatLog) {
+      if (entry.role === 'user') appendUser(entry.prompt || '', entry.images || [], entry.files || []);
+      else if (entry.role === 'assistant') {
+        const target = appendAssistant();
+        if (entry.image) renderGeneratedImage(target.content, entry.image);
+        else renderAnswer(target.content, entry.answer, entry.complete !== false);
+      } else if (entry.role === 'note') {
+        const note = document.createElement('p'); note.className = 'continuity-note';
+        note.textContent = entry.text; ui.messages.append(note);
+      }
+    }
+  }
+  async function restoreChat() {
+    try {
+      // Some browsers never answer indexedDB.open; do not leave sending disabled.
+      const state = await Promise.race([
+        chatStore('readonly', store => store.get(CHAT_KEY)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000))
+      ]);
+      if (state?.version === 1 && Array.isArray(state.conversation) && Array.isArray(state.chatLog) && state.chatLog.length) {
+        conversation.push(...state.conversation);
+        chatLog.push(...state.chatLog);
+        conversationMemory.restore(state.memory);
+        document.body.classList.add('has-messages');
+        renderSavedChat();
+        scrollBottom();
+      }
+    } catch { /* Without browser storage the chat still works for this page. */ }
+    finally { restoring = false; updateSend(); }
+  }
+  $('newChat').addEventListener('click', async () => {
+    if (controller || restoring) return;
+    if (chatLog.length && !confirm('지금 대화를 지우고 새 대화를 시작할까요?\n지운 대화는 되돌릴 수 없어요.')) return;
+    conversation.splice(0);
+    chatLog.splice(0);
+    conversationMemory = window.HaikuConversationMemory.create();
+    recoveryButtons.clear();
+    ui.messages.replaceChildren();
+    document.body.classList.remove('has-messages');
+    status('');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    try { await chatStore('readwrite', store => store.delete(CHAT_KEY)); }
+    catch { status('저장된 대화를 지우지 못했어요. 새로고침하면 이전 대화가 다시 보일 수 있어요.'); }
+    ui.prompt.focus();
+  });
+
   updateThinking();
   updateSend();
+  restoreChat();
 })();

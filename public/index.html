@@ -10,12 +10,12 @@
   <script src="/native-stream.js?v=exa-2" defer></script>
   <script src="/game-preview.js?v=performance-20261107" defer></script>
   <script src="/conversation-memory.js?v=continuity-20261107" defer></script>
-  <script src="/app.js?v=haiku-effort-20261116" defer></script>
+  <script src="/app.js?v=image-20261130" defer></script>
   <script src="/canvas.js?v=canvas-actions-20261107" defer></script>
 </head>
 <body>
   <div id="chatScreen">
-  <header class="header"><span class="wordmark">하이쿠</span><div class="header-actions"><span class="model-label"><span id="modelDisplay">Haiku 5.5</span> <span aria-hidden="true">·</span> <span id="effortDisplay">Medium</span></span><button id="canvasOpen" class="canvas-open" type="button" aria-haspopup="dialog">프롬프트 캔버스</button></div></header>
+  <header class="header"><span class="wordmark">하이쿠</span><div class="header-actions"><span class="model-label"><span id="modelDisplay">Haiku 5.5</span> <span aria-hidden="true">·</span> <span id="effortDisplay">Medium</span></span><button id="newChat" class="canvas-open" type="button" title="지금 대화를 지우고 새로 시작해요">새 대화</button><button id="canvasOpen" class="canvas-open" type="button" aria-haspopup="dialog">프롬프트 캔버스</button><button id="modelOpen" class="canvas-open" type="button" aria-haspopup="dialog" title="선생님이 학생에게 보여 줄 모델을 고릅니다">선생님 메뉴</button></div></header>
   <main id="main" class="main">
     <section id="welcome" class="welcome"><h1>무엇을 만들어 볼까요?</h1><p>만들고 싶은 게임이나 필요한 이미지를 요청해 보세요.</p></section>
     <section id="messages" class="messages" aria-label="대화" aria-live="off"></section>
@@ -28,10 +28,10 @@
           <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,.html,.htm,text/html" multiple hidden>
           <button id="attach" class="icon-button attach-button" type="button" aria-label="이미지 또는 HTML 파일 첨부" title="이미지 또는 HTML 파일 첨부 · Ctrl+V로 이미지 붙여넣기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
           <span class="input-hint">이미지·HTML 파일 첨부</span>
-          <label class="effort-control" for="effortSelect"><span>에포트</span><select id="effortSelect" aria-label="에포트 설정"><option value="medium" selected>Medium</option><option value="high">High</option></select></label>
+          <label class="effort-control" for="effortSelect"><span>모델</span><select id="effortSelect" aria-label="모델과 에포트 설정"><option value="haiku-medium" selected>Haiku 5.5 Medium</option><option value="haiku-high">Haiku 5.5 High</option></select></label>
           <button id="thinkingToggle" class="thinking-toggle" type="button" role="switch" aria-checked="false" aria-label="추론" aria-describedby="thinkingHint" title="추론 켜기 · 복잡한 문제를 더 검토하며, 응답 시작까지 시간이 더 걸릴 수 있어요."><span class="thinking-track" aria-hidden="true"></span><span id="thinkingLabel">추론 꺼짐</span></button>
           <span id="thinkingHint" class="sr-only">켜면 복잡한 문제를 더 검토하며, 응답 시작까지 시간이 더 걸릴 수 있어요. 선택한 에포트로 답변해요.</span>
-          <button id="imageModeToggle" class="thinking-toggle image-mode-toggle" type="button" role="switch" aria-checked="false" aria-label="이미지 생성" title="켜면 입력한 문장으로 이미지를 만들어요"><span class="thinking-track" aria-hidden="true"></span><span id="imageModeLabel">이미지 꺼짐</span></button>
+          <button id="imageModeToggle" class="thinking-toggle image-mode-toggle" type="button" role="switch" aria-checked="false" aria-label="이미지 생성" title="켜면 입력한 문장과 첨부한 그림으로 이미지를 만들어요"><span class="thinking-track" aria-hidden="true"></span><span id="imageModeLabel">이미지 꺼짐</span></button>
           <button id="send" class="icon-button send-button" type="submit" aria-label="보내기" title="보내기" disabled><svg id="sendIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 12 6-6 6 6M12 6v13"/></svg><svg id="stopIcon" viewBox="0 0 24 24" aria-hidden="true" hidden><rect x="7" y="7" width="10" height="10" rx="1"/></svg></button>
         </div>
       </form>
@@ -41,9 +41,23 @@
   </main>
   </div>
   <dialog id="previewDialog" class="preview-dialog" aria-labelledby="previewTitle">
-    <div class="preview-header"><h2 id="previewTitle">게임 미리보기</h2><button id="previewOpenTab" class="preview-button" type="button">↗ 새 탭에서 실행</button><button id="previewClose" class="icon-button" type="button" aria-label="미리보기 닫기" title="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
-    <p id="previewError" class="preview-error" role="alert" hidden></p>
-    <iframe id="previewFrame" title="게임 미리보기" sandbox="allow-scripts allow-pointer-lock" allow="autoplay; fullscreen" referrerpolicy="no-referrer"></iframe>
+    <div class="preview-header"><h2 id="previewTitle">만든 파일 보기</h2><button id="previewOpenTab" class="preview-button" type="button">↗ 새 탭에서 실행</button><button id="previewClose" class="icon-button" type="button" aria-label="미리보기 닫기" title="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
+    <div id="previewError" class="preview-error" role="alert" hidden><span id="previewErrorText"></span><button id="previewFix" class="preview-fix" type="button">고치기</button></div>
+    <iframe id="previewFrame" title="만든 파일 보기" sandbox="allow-scripts allow-pointer-lock" allow="autoplay; fullscreen" referrerpolicy="no-referrer"></iframe>
+  </dialog>
+  <dialog id="modelDialog" class="canvas-dialog model-dialog" aria-labelledby="modelTitle" aria-describedby="modelHint">
+    <div class="canvas-header"><h2 id="modelTitle">선생님 메뉴</h2><button id="modelClose" class="icon-button" type="button" aria-label="선생님 메뉴 닫기" title="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
+    <div class="canvas-body">
+      <p id="modelHint" class="canvas-hint">Haiku 5.5 Medium·High는 항상 쓸 수 있어요. 나머지는 선생님이 체크한 모델만 학생 화면에 보이고, 체크를 끄면 학생은 새로고침하지 않아도 바로 쓸 수 없어요.</p>
+      <form id="modelLoginForm" class="canvas-login-form">
+        <label for="modelPassword">선생님 비밀번호</label>
+        <div class="canvas-password-row"><input id="modelPassword" type="password" autocomplete="current-password" maxlength="256" placeholder="비밀번호 입력"><button id="modelLoginSubmit" class="canvas-button primary" type="submit">로그인</button></div>
+      </form>
+      <fieldset id="modelChoices" class="model-choices" hidden><legend class="sr-only">학생이 쓸 모델</legend></fieldset>
+      <label id="waitGameChoice" class="model-choice wait-game-choice" hidden><input id="waitGameToggle" type="checkbox" checked><span>기다리는 동안 공룡 게임 켜기</span></label>
+      <p id="modelStatus" class="canvas-status" role="status" aria-live="polite"></p>
+      <div class="canvas-actions"><button id="modelLogout" class="canvas-button subtle" type="button" hidden>로그아웃</button></div>
+    </div>
   </dialog>
   <dialog id="canvasDialog" class="canvas-dialog" aria-labelledby="canvasTitle" aria-describedby="canvasHint">
     <div class="canvas-header"><h2 id="canvasTitle">프롬프트 캔버스</h2><button id="canvasClose" class="icon-button" type="button" aria-label="캔버스 닫기" title="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>

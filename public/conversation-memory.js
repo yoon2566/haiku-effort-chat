@@ -17,6 +17,11 @@
       record(html) { if (typeof html === 'string' && /<html(?:\s|>)/i.test(html) && /<\/html\s*>/i.test(html)) latestHtml = html; },
       get latestHtml() { return latestHtml; },
       get revisions() { return revisions; },
+      snapshot() { return { latestHtml, revisions }; },
+      restore(state) {
+        if (typeof state?.latestHtml === 'string') latestHtml = state.latestHtml;
+        if (Number.isSafeInteger(state?.revisions) && state.revisions >= 0) revisions = state.revisions;
+      },
       async prepare(history, pending, summarize, signal) {
         const total = size(history) + textOf(pending).length;
         if (!history.length || (total < TRIGGER && history.length < 60)) {

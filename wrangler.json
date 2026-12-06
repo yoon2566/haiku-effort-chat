@@ -16,6 +16,10 @@
       {
         "name": "PROMPT_CANVAS",
         "class_name": "PromptCanvas"
+      },
+      {
+        "name": "MODEL_SETTINGS",
+        "class_name": "ModelSettings"
       }
     ]
   },
@@ -25,6 +29,12 @@
       "new_sqlite_classes": [
         "ChatRateLimit",
         "PromptCanvas"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "ModelSettings"
       ]
     }
   ]
